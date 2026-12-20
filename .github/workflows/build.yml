@@ -1,0 +1,94 @@
+name: Build Nova
+
+on:
+  workflow_dispatch:
+  push:
+
+concurrency:
+  group: build-nova
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the Nova project (unzips it if you uploaded the zip)
+        id: find
+        run: |
+          DIR=""
+          if [ -f settings.gradle.kts ]; then
+            DIR="."
+          else
+            for z in *.zip; do
+              if [ -f "$z" ]; then unzip -q -o "$z" -d _nova; fi
+            done
+            if [ -f nova-source.txt ]; then
+              base64 -d nova-source.txt > _n.zip
+              unzip -q -o _n.zip -d _nova
+            fi
+            FOUND=$(find _nova -name settings.gradle.kts 2>/dev/null | head -1)
+            if [ -n "$FOUND" ]; then DIR=$(dirname "$FOUND"); fi
+          fi
+          if [ -z "$DIR" ]; then
+            echo "::error::Could not find the Nova project. Upload Nova-project.zip to the main page of this repository, then run this again."
+            exit 1
+          fi
+          echo "Project folder: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.14.3
+
+      - name: Accept Android SDK licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+
+      - name: Build the Nova APK
+        working-directory: ${{ steps.find.outputs.dir }}
+        env:
+          GRADLE_OPTS: -Dorg.gradle.daemon=false -Dkotlin.daemon.jvm.options=-Xmx2g
+        run: gradle --no-daemon --stacktrace :app:assembleCloudDebug
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Nova-APK
+          path: "${{ steps.find.outputs.dir }}/app/build/outputs/apk/cloud/debug/*.apk"
+          if-no-files-found: error
+
+      # The same app with a language model inside it, so Nova can think on the tablet with no internet.
+      # The model is Qwen3 1.7B (Apache 2.0 licence, free to use). If this part fails, the plain Nova above is still good.
+      - name: Build Nova with the AI inside
+        id: brain
+        continue-on-error: true
+        working-directory: ${{ steps.find.outputs.dir }}
+        env:
+          GRADLE_OPTS: -Dorg.gradle.daemon=false -Dkotlin.daemon.jvm.options=-Xmx2g
+        run: |
+          mkdir -p app/src/llmAssets
+          curl -L --fail --retry 4 --retry-delay 5 -o app/src/llmAssets/model.litertlm \
+            https://huggingface.co/litert-community/Qwen3-1.7B/resolve/main/Qwen3-1.7B_dynamic_wi4b32_afp32.litertlm
+          ls -la app/src/llmAssets
+          SIZE=$(stat -c %s app/src/llmAssets/model.litertlm)
+          if [ "$SIZE" -lt 500000000 ]; then
+            echo "::error::The AI model download looks incomplete ($SIZE bytes)."
+            exit 1
+          fi
+          gradle --no-daemon --stacktrace :app:assembleOfflineDebug -Phermo.llm=true
+          mkdir -p brain-out
+          cp app/build/outputs/apk/offline/debug/*.apk brain-out/Nova-with-AI.apk
+
+      - uses: actions/upload-artifact@v4
+        if: steps.brain.outcome == 'success'
+        with:
+          name: Nova-APK-with-AI
+          path: "${{ steps.find.outputs.dir }}/brain-out/*.apk"
+          compression-level: 0
+          if-no-files-found: error
